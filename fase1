@@ -1,0 +1,357 @@
+
+#importando bibliotecas
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+
+# carregando os arquivos para serem tratados
+orders = pd.read_csv('olist_orders_dataset.csv')
+items = pd.read_csv('olist_order_items_dataset.csv')
+payments = pd.read_csv('olist_order_payments_dataset.csv')
+reviews = pd.read_csv('olist_order_reviews_dataset.csv')
+customers = pd.read_csv('olist_customers_dataset.csv')
+sellers = pd.read_csv('olist_sellers_dataset.csv')
+products = pd.read_csv('olist_products_dataset.csv')
+
+# convertendo minhas datas
+orders["order_purchase_timestamp"] = pd.to_datetime(orders["order_purchase_timestamp"], errors="coerce")
+orders["order_delivered_customer_date"] = pd.to_datetime(orders["order_delivered_customer_date"], errors="coerce")
+orders["order_estimated_delivery_date"] = pd.to_datetime(orders["order_estimated_delivery_date"], errors="coerce")
+
+items["shipping_limit_date"] = pd.to_datetime(items["shipping_limit_date"], errors="coerce")
+reviews["review_creation_date"] = pd.to_datetime(reviews["review_creation_date"], errors="coerce")
+
+# criando minha dim data
+dim_data = pd.DataFrame(
+    pd.date_range(start="2016-01-01", end="2018-12-31"),
+    columns=["data"]
+)
+
+dim_data["id_data"] = dim_data["data"].dt.strftime("%Y%m%d")
+dim_data["ano"] = dim_data["data"].dt.year
+dim_data["mes"] = dim_data["data"].dt.month
+dim_data["ano_mes"] = dim_data["data"].dt.strftime("%Y-%m-%d")
+
+
+orders["id_data_compra"] = orders["order_purchase_timestamp"].dt.strftime("%Y%m%d")
+
+# fato sendo criada 
+fato = items.merge(orders, on="order_id", how="left")
+
+# pagamentos
+
+pagamentos_agg = payments.groupby("order_id").agg(
+    pagamento_total=("payment_value", "sum"),
+    tipo_pagamento=("payment_type", "first"),
+    parcelas_max=("payment_installments", "max")
+).reset_index()
+
+# garante que não existe duplicação no fato
+cols_remove = ["pagamento_total", "tipo_pagamento", "parcelas_max"]
+fato = fato.drop(columns=cols_remove, errors="ignore")
+
+#limpando o merge
+fato = fato.merge(
+    pagamentos_agg,
+    on="order_id",
+    how="left",
+    suffixes=("", "")
+)
+
+# reviews
+reviews_agg = reviews.groupby("order_id").agg(
+    review_score=("review_score", "mean")
+).reset_index()
+
+fato = fato.merge(reviews_agg, on="order_id", how="left")
+
+# produtos
+fato = fato.merge(products, on="product_id", how="left")
+
+# clientes
+fato = fato.merge(customers, on="customer_id", how="left")
+
+# convertendo 'variaveis'
+fato["price"] = pd.to_numeric(fato["price"], errors="coerce").fillna(0)
+fato["freight_value"] = pd.to_numeric(fato["freight_value"], errors="coerce").fillna(0)
+
+
+# receita total
+fato["receita_total"] = (fato["price"] + fato["freight_value"]).round(2)
+
+fato["tempo_entrega_dias"] = (
+    (
+        fato["order_delivered_customer_date"] -
+        fato["order_purchase_timestamp"]
+    ).dt.total_seconds() / 86400
+).round(0).astype("Int64")
+
+# atraso 
+fato["atraso"] = (
+    fato["order_delivered_customer_date"].notna() &
+    fato["order_estimated_delivery_date"].notna() &
+    (fato["order_delivered_customer_date"] >
+     fato["order_estimated_delivery_date"])
+)
+
+
+cols = [
+    'order_purchase_timestamp',
+    'order_approved_at',
+    'order_estimated_delivery_date',
+    'order_delivered_customer_date'
+]
+
+# Garantir datetime
+fato[cols] = fato[cols].apply(pd.to_datetime)
+
+# Métricas
+fato['tempo_aprovacao'] = (
+    fato['order_approved_at'] - fato['order_purchase_timestamp']
+).dt.days
+
+fato['tempo_envio'] = (
+    fato['order_estimated_delivery_date'] - fato['order_approved_at']
+).dt.days
+
+fato['tempo_entrega'] = (
+    fato['order_delivered_customer_date'] - fato['order_estimated_delivery_date']
+).dt.days
+
+
+
+# produtos mais vendidos
+produtos_vendidos = (
+    fato.groupby("product_id")
+    .agg(
+        total_vendido=("order_item_id", "count"),
+        receita_total=("receita_total", "sum")
+    )
+    .reset_index()
+    .sort_values(by="total_vendido", ascending=False)
+)
+
+produtos_vendidos = produtos_vendidos.merge(products, on="product_id", how="left")
+
+# receita mensal
+fato["ano_mes"] = fato["order_purchase_timestamp"].dt.strftime("%Y-%m")
+
+receita_mensal = (
+    fato.groupby("ano_mes")
+    .agg(receita=("receita_total", "sum"))
+    .reset_index()
+)
+
+receita_mensal["crescimento"] = receita_mensal["receita"].pct_change() * 100
+
+#KPI
+
+ticket_medio = fato["receita_total"].sum() / fato["order_id"].nunique()
+
+estatisticas_receita = {
+    "media": fato["receita_total"].mean(),
+    "mediana": fato["receita_total"].median(),
+    "desvio_padrao": fato["receita_total"].std(),
+    "max": fato["receita_total"].max(),
+    "min": fato["receita_total"].min()
+}
+
+estatisticas_entrega = {
+    "media": fato["tempo_entrega_dias"].mean(),
+    "mediana": fato["tempo_entrega_dias"].median(),
+    "desvio_padrao": fato["tempo_entrega_dias"].std()
+}
+
+
+
+fato["review_score"] = fato["review_score"] / 10
+
+
+
+
+
+snapshot_date = fato["order_purchase_timestamp"].max()
+
+rfm = fato.groupby("customer_unique_id").agg(
+    Recency=("order_purchase_timestamp", lambda x: (snapshot_date - x.max()).days),
+    Frequency=("order_id", "nunique"),
+    Monetary=("receita_total", "sum")
+).reset_index()
+
+
+rfm["Monetary"] = rfm["Monetary"].round(2)
+
+rfm["R_score"] = pd.qcut(rfm["Recency"], 4, labels=[4,3,2,1])
+rfm["F_score"] = pd.qcut(rfm["Frequency"].rank(method="first"), 4, labels=[1,2,3,4])
+rfm["M_score"] = pd.qcut(rfm["Monetary"], 4, labels=[1,2,3,4])
+
+rfm["RFM_Score"] = (
+    rfm["R_score"].astype(str) +
+    rfm["F_score"].astype(str) +
+    rfm["M_score"].astype(str)
+)
+
+# segmentação
+def segmentar(score):
+    r = int(score[0])
+    f = int(score[1])
+    m = int(score[2])
+
+    if r >= 4 and f >= 3 and m >= 3:
+        return "VIP"
+    elif r <= 2:
+        return "Churn Risk"
+    else:
+        return "Regular"
+
+rfm["segmento"] = rfm["RFM_Score"].apply(segmentar)
+
+
+# mês da compra
+fato["order_month"] = fato["order_purchase_timestamp"].dt.to_period("M")
+
+# mês da primeira compra (coorte)
+fato["cohort"] = fato.groupby("customer_unique_id")["order_month"].transform("min")
+
+# idade da coorte (em meses)
+fato["cohort_index"] = (
+    (fato["order_month"].dt.year - fato["cohort"].dt.year) * 12 +
+    (fato["order_month"].dt.month - fato["cohort"].dt.month)
+)
+
+
+cohort_data = fato.groupby(["cohort", "cohort_index"])["customer_unique_id"].nunique().reset_index()
+
+cohort_pivot = cohort_data.pivot_table(
+    index="cohort",
+    columns="cohort_index",
+    values="customer_unique_id"
+)
+
+# garante base correta (remove divisão por zero)
+cohort_size = cohort_pivot.iloc[:, 0].replace(0, pd.NA)
+
+retention = cohort_pivot.divide(cohort_size, axis=0)
+
+retention = retention.fillna(0)
+retention_percent = retention * 100
+
+
+retention_long = retention_percent.reset_index().melt(
+    id_vars="cohort",
+    var_name="cohort_index",
+    value_name="retention"
+)
+
+fato = fato.merge(
+    rfm[["customer_unique_id", "RFM_Score", "segmento"]],
+    on="customer_unique_id",
+    how="left"
+)
+
+df_model = fato[["tempo_entrega_dias", "review_score"]].copy()
+
+# força conversão TOTAL para número
+df_model["tempo_entrega_dias"] = pd.to_numeric(df_model["tempo_entrega_dias"], errors="coerce")
+df_model["review_score"] = pd.to_numeric(df_model["review_score"], errors="coerce")
+
+# remove valores inválidos
+df_model = df_model.dropna()
+
+# garante que NÃO existe object escondido
+df_model = df_model.astype(float)
+
+X = sm.add_constant(df_model["tempo_entrega_dias"].values)
+y = df_model["review_score"].values
+
+model = sm.OLS(y, X).fit()
+
+print(model.summary())
+
+receita_mensal = fato.groupby("order_month")["receita_total"].sum()
+
+forecast = receita_mensal.rolling(3).mean()
+
+fato["status_entrega"] = fato["tempo_entrega_dias"].apply(
+    lambda x: "Rápida" if x <= 7 else "Normal" if x <= 15 else "Lenta"
+)
+
+fato["tempo_entrega_dias"].describe()
+
+
+top_sellers = fato.groupby("seller_id")["receita_total"].sum().sort_values(ascending=False)
+
+
+
+
+
+
+
+kpis = {
+    "receita_total": fato["receita_total"].sum(),
+    "ticket_medio": fato["receita_total"].mean(),
+    "total_pedidos": fato["order_id"].nunique(),
+    "clientes_unicos": fato["customer_unique_id"].nunique(),
+    "tempo_medio_entrega": fato["tempo_entrega_dias"].mean(),
+    "nota_media": fato["review_score"].mean()
+}
+
+print(kpis)
+
+
+
+
+
+fato_final = fato[[
+    "order_id",
+    "customer_unique_id",
+    "product_id",
+    "seller_id",
+    "order_purchase_timestamp",
+    "receita_total",
+    "tempo_entrega_dias",
+    "review_score",
+    "atraso"
+]]
+
+
+clientes = fato.groupby("customer_unique_id").agg({
+    "receita_total": "sum",
+    "order_id": "nunique",
+    "review_score": "mean",
+    "tempo_entrega_dias": "mean"
+})
+
+
+sellers_kpi = fato.groupby("seller_id").agg({
+    "receita_total": "sum",
+    "order_id": "nunique",
+    "tempo_entrega_dias": "mean"
+})
+
+
+
+
+# utilizado como alguns testes 
+
+fato.head()
+fato.dtypes
+fato["freight_value"].unique()
+items.dtypes
+orders.dtypes
+payments.dtypes
+receita_mensal.dtypes
+produtos_vendidos.dtypes
+
+# exportando os arquivos
+
+dim_data.to_csv("dim_data.csv", index=False)
+fato.to_csv("fato_final.csv", index=False)
+produtos_vendidos.to_csv("produtos_vendidos.csv", index=False)
+receita_mensal.to_csv("receita_mensal.csv", index=False)
+retention_percent.to_csv("cohort_retention.csv")
+rfm.to_csv("rfm_segmentacao.csv", index=False)
+clientes.to_csv("clientes_kpi.csv")
+sellers_kpi.to_csv("sellers_kpi.csv")
+
